@@ -134,17 +134,11 @@ function normalizeCertifications(data) {
     return [];
 }
 function updatePendingArrayField(fieldName, originalValue, currentArray) {
-
     const current = currentArray.join(", ");
-
     let original = "";
-
     if (Array.isArray(originalValue)) {
-
         original = originalValue.join(", ");
-
     } else if (typeof originalValue === "string") {
-
         try {
             const parsed = JSON.parse(originalValue);
 
@@ -250,6 +244,9 @@ function applyCorrectTemplate(companyName, callback) {
         setDefaultTemplateState();
         showContent();
         tryRenderMarker();
+        if (callback) {
+           callback();
+        }
         return;
     }
 

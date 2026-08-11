@@ -99,6 +99,9 @@ function cc_save_dish_inline_field() {
     error_log("[CC SAVE] START pid=" . getmypid());
     @set_time_limit(60);
     @ini_set('memory_limit', '256M');
+    $title       = trim($changes['name'] ?? $changes['title'] ?? '');
+    $description = trim($changes['description'] ?? '');
+
 
     if (!is_user_logged_in()) {
         wp_send_json_error(['message' => 'Unauthorized'], 403);
@@ -115,15 +118,22 @@ function cc_save_dish_inline_field() {
     if (!$item_id || empty($changes) || !is_array($changes)) {
         wp_send_json_error(['message' => 'Missing or invalid data'], 400);
     }
+    if ($item_id === 'new-item' || isset($changes['name']) || isset($changes['description'])) {
+        error_log("[CC_CREATE_DISH] new item: title $title, desc $description");
+        if (empty($title) || empty($description)) {
+            error_log("[CC_CREATE_DISH] empty detected");
+            wp_send_json_error([
+                'message' => 'Validation Error: Name and Description are required.'
+            ], 400);
+            exit;
+        }
+    }
 
     $is_creation = ($item_id === 'new-dish' || $item_id === 'new-item');
 
     if ($is_creation) {
         $item_data = [
-            'type'             => 'Dish',
-            'additionalFields' => [
-                'type' => 'Dish'
-            ]
+            'type'             => 'Dish'
         ];
     } else {
         $item_data = cc_get_item_info_by_id($item_id);
@@ -178,15 +188,38 @@ function cc_save_dish_inline_field() {
         } else {
             $sanitized_val = call_user_func($allowed[$key]['sanitize'], wp_unslash($value));
         }
+        if ($key === 'ingredients') {
+            error_log("[CC_CREATE_DISH] $key: " . print_r($value, true));
 
-        if ($key === 'ingredients' && !empty($sanitized_val)) {
+            $sanitized_val = $value;
+
+            // 1. If it's a stringified JSON (e.g. "[{\"id\":\"123\"}]"), unslash & decode
             if (is_string($sanitized_val)) {
-                $decoded_ingredients = json_decode($sanitized_val, true);
-                if (is_array($decoded_ingredients)) {
-                    $sanitized_val = $decoded_ingredients;
+                $unslashed = wp_unslash($sanitized_val);
+                $decoded = json_decode($unslashed, true);
+
+                if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                    $sanitized_val = $decoded;
                 } else {
+                    // Fallback: comma-separated string
                     $sanitized_val = array_filter(array_map('trim', explode(',', $sanitized_val)));
                 }
+            }
+
+            // 2. Sanitize elements safely (whether originally an array or decoded above)
+            if (is_array($sanitized_val)) {
+                $clean_ingredients = [];
+                foreach ($sanitized_val as $ing) {
+                    if (is_array($ing)) {
+                        // Preserves UUID key-value objects: {"24ac...": "new one 2"}
+                        $clean_ingredients[] = array_map('sanitize_text_field', wp_unslash($ing));
+                    } else {
+                        $clean_ingredients[] = sanitize_text_field(wp_unslash($ing));
+                    }
+                }
+                $sanitized_val = $clean_ingredients;
+            } else {
+                $sanitized_val = [];
             }
         }
         if ($key === 'nutritionalInfo' && !empty($sanitized_val)) {
@@ -197,19 +230,29 @@ function cc_save_dish_inline_field() {
                 }
             }
         }
-        if (($key === 'allergens' || $key === 'cookingTypes') && !empty($sanitized_val)) {
-            if (is_string($sanitized_val)) {
-                $sanitized_val = array_filter(array_map('trim', explode(',', $sanitized_val)));
-            }
-        }
-        if ($key === 'certifications' && !empty($sanitized_val)) {
-            if (is_string($sanitized_val)) {
-                $decoded_certs = json_decode($sanitized_val, true);
-                if (is_array($decoded_certs)) {
-                    $sanitized_val = $decoded_certs;
+        if ($key === 'allergens' || $key === 'cookingTypes') {
+            error_log("[CC_CREATE_DISH] $key: " . print_r($value, true));
+
+            // Determine working input (whether string or raw array)
+            $input_data = $value;
+
+            // Handle stringified JSON or comma-separated string
+            if (is_string($input_data)) {
+                $unslashed = wp_unslash($input_data);
+                $decoded   = json_decode($unslashed, true);
+
+                if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                    $input_data = $decoded;
                 } else {
-                    $sanitized_val = [];
+                    $input_data = array_filter(array_map('trim', explode(',', $input_data)));
                 }
+            }
+
+            // Sanitize elements
+            if (is_array($input_data)) {
+                $sanitized_val = array_values(array_map('sanitize_text_field', wp_unslash($input_data)));
+            } else {
+                $sanitized_val = [];
             }
         }
         $validated_updates[] = [
@@ -253,10 +296,7 @@ function cc_save_dish_inline_field() {
     }
 
     // Clean up redundant fields for Dish items
-    if (($item_data['type'] ?? '') === 'Dish' || ($item_data['additionalFields']['type'] ?? '') === 'Dish') {
-        if (isset($item_data['additionalFields']['type'])) {
-            unset($item_data['additionalFields']['type']);
-        }
+    if (($item_data['type'] ?? '') === 'Dish') {
         if (isset($item_data['additionalFields']['producer'])) {
             unset($item_data['additionalFields']['producer']);
         }
