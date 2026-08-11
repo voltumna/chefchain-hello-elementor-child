@@ -1,0 +1,22 @@
+{
+	"settings": {
+		"typography": {
+			"fontFamilies": [
+				{
+					"fontFamily": "six-hands-black",
+					"slug": "six-hands-black",
+					"fontFace": [
+						{
+							"fontFamily": "six-hands-black",
+							"fontStretch": "",
+							"fontStyle": "normal",
+							"fontWeight": "400",
+							"src": "https://chefchain.org/ch3fch41n/wp-content/uploads/useanyfont/1725Six-hands-black.woff2"
+						}
+					],
+					"isUAF": true
+				}
+			]
+		}
+	}
+}

@@ -1,0 +1,104 @@
+/* =========================
+   CHEFCHAIN SKIN — The Transparent Table
+   ========================= */
+
+/* 1) Variabili + font base */
+body.skin-transparent,
+body.skin-transparent-table,
+body.cc-skin-transparent,
+body.cc-skin-transparent-table {
+  /* palette dalla tavola colori */
+  --cc-bg:     #f1e9db;
+  --cc-text:   #1f2937;
+  --cc-brand:  #1e1f43; /* navy headings/links */
+  --cc-accent: #073d5f; /* accent/hover */
+  --cc-forest: #003b34; /* dark green */
+  --cc-sage:   #6f8c81; /* sage */
+  --cc-claret: #53131f; /* claret */
+
+  background: var(--cc-bg) !important;
+  color: var(--cc-text);
+  font-family: 'Gantari', system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+  font-weight: 300; /* Light per copy */
+  line-height: 1.6;
+}
+
+/* 2) Titoli */
+body.skin-transparent h1,
+body.skin-transparent h2,
+body.skin-transparent h3,
+body.skin-transparent-table h1,
+body.skin-transparent-table h2,
+body.skin-transparent-table h3,
+body.cc-skin-transparent h1,
+body.cc-skin-transparent h2,
+body.cc-skin-transparent h3,
+body.cc-skin-transparent-table h1,
+body.cc-skin-transparent-table h2,
+body.cc-skin-transparent-table h3{
+  font-family: 'Gantari', sans-serif;
+  font-weight: 800;                 /* Extra Bold */
+  color: var(--cc-brand);
+  letter-spacing: .01em;
+}
+
+/* 3) Link & bottoni */
+body.skin-transparent a,
+body.skin-transparent-table a,
+body.cc-skin-transparent a,
+body.cc-skin-transparent-table a { color: var(--cc-brand); }
+body.skin-transparent a:hover,
+body.skin-transparent-table a:hover,
+body.cc-skin-transparent a:hover,
+body.cc-skin-transparent-table a:hover { color: var(--cc-accent); }
+
+body.skin-transparent .elementor-button,
+body.skin-transparent-table .elementor-button,
+body.cc-skin-transparent .elementor-button,
+body.cc-skin-transparent-table .elementor-button,
+body.skin-transparent .elementor .elementor-button,
+body.skin-transparent-table .elementor .elementor-button,
+body.cc-skin-transparent .elementor .elementor-button,
+body.cc-skin-transparent-table .elementor .elementor-button{
+  background: var(--cc-accent) !important;
+  color:#fff !important;
+  border:0 !important;
+  border-radius: 10px;
+  box-shadow:none;
+}
+
+/* 4) Togli fondi bianchi interni di Elementor (landing) */
+body.skin-transparent .elementor-section,
+body.skin-transparent .elementor-container,
+body.skin-transparent .elementor-column,
+body.skin-transparent .elementor-widget-wrap,
+body.skin-transparent-table .elementor-section,
+body.skin-transparent-table .elementor-container,
+body.skin-transparent-table .elementor-column,
+body.skin-transparent-table .elementor-widget-wrap,
+body.cc-skin-transparent .elementor-section,
+body.cc-skin-transparent .elementor-container,
+body.cc-skin-transparent .elementor-column,
+body.cc-skin-transparent .elementor-widget-wrap,
+body.cc-skin-transparent-table .elementor-section,
+body.cc-skin-transparent-table .elementor-container,
+body.cc-skin-transparent-table .elementor-column,
+body.cc-skin-transparent-table .elementor-widget-wrap{
+  background: transparent !important;
+}
+
+/* 5) Header app + piccolo shadow (facoltativo sulla landing) */
+body.skin-transparent .site-header,
+body.skin-transparent-table .site-header,
+body.cc-skin-transparent .site-header,
+body.cc-skin-transparent-table .site-header{
+  background:#fff;
+  box-shadow: 0 10px 24px rgba(7,61,95,.08);
+}
+
+/* 6) Utilità per accenti della palette (se servono in blocchi custom) */
+.bg-forest{ background: var(--cc-forest) !important; color:#fff; }
+.bg-sage{   background: var(--cc-sage) !important;   color:#111; }
+.bg-claret{ background: var(--cc-claret) !important; color:#fff; }
+.text-brand{ color: var(--cc-brand) !important; }
+.text-accent{ color: var(--cc-accent) !important; }

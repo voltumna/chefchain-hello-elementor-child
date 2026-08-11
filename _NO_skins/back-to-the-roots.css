@@ -1,0 +1,26 @@
+/* Back to the Roots */
+
+/* 1) Define the palette for this skin on the actual body class you have */
+body.skin-roots{
+  --cc-bg:   #ffffff;
+  --cc-text: #1f2937; /* slate-800-ish */
+  --cc-earth:#1a4b3e; /* deep green */
+  --cc-moss: #a7c957; /* mossy accent */
+}
+
+/* 2) Use the correct selector (skin-roots, not cc-skin-roots) */
+body.skin-roots { background: var(--cc-bg); color: var(--cc-text); }
+
+body.skin-roots h1,
+body.skin-roots h2,
+body.skin-roots h3 {
+  color: var(--cc-earth);
+  text-decoration: underline;
+}
+
+/* Raise specificity a bit to beat Elementor's defaults */
+body.skin-roots .tag {
+  background: var(--cc-moss);
+  color: #223;
+}
+

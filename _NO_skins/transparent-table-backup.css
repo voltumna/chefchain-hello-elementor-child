@@ -1,0 +1,24 @@
+/* The Transparent Table */
+body.cc-skin-transparent{
+  background: var(--cc-bg) !important;
+  color: var(--cc-text);
+}
+
+body.cc-skin-transparent h1,
+body.cc-skin-transparent h2,
+body.cc-skin-transparent h3{
+  color: var(--cc-brand);
+}
+
+/* elimina i bianchi messi da Elementor dentro la landing */
+.cc-skin-transparent .elementor-section,
+.cc-skin-transparent .elementor-container,
+.cc-skin-transparent .elementor-column,
+.cc-skin-transparent .elementor-widget-wrap{
+  background: transparent !important;
+}
+
+/* bottoni */
+.cc-skin-transparent .elementor-button{
+  border-radius: 10px;
+}

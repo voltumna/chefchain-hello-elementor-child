@@ -1,0 +1,75 @@
+/* === Flavors Unfolded (skin: flavors) =============================== */
+
+/* 1) Variabili palette + base font */
+body.cc-skin-flavors,
+body.cc-skin-flavors-unfolded {
+  --cc-bg:     #ece9ff;   /* lavanda chiaro come nel mockup */
+  --cc-text:   #122023;   /* testo */
+  --cc-brand:  #585fa8;   /* viola brand */
+  --cc-accent: #ee721c;   /* arancio accent */
+  --cc-lime:   #d5da21;
+  --cc-yellow: #fcc00c;
+  --cc-green:  #183c1e;
+
+  background: var(--cc-bg) !important;
+  color: var(--cc-text);
+  font-family: 'Proza Libre', system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+}
+
+/* 2) Headings con Viva Sans */
+body.cc-skin-flavors h1,
+body.cc-skin-flavors h2,
+body.cc-skin-flavors h3,
+body.cc-skin-flavors-unfolded h1,
+body.cc-skin-flavors-unfolded h2,
+body.cc-skin-flavors-unfolded h3{
+  font-family: 'Viva Sans', system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  font-weight: 700;
+  letter-spacing: .02em;
+  color: var(--cc-brand);
+}
+
+/* 3) Link */
+body.cc-skin-flavors a,
+body.cc-skin-flavors-unfolded a{ color: var(--cc-brand); }
+body.cc-skin-flavors a:hover,
+body.cc-skin-flavors-unfolded a:hover{ color: var(--cc-accent); }
+
+/* 4) Bottoni Elementor */
+body.cc-skin-flavors .elementor-button,
+body.cc-skin-flavors .elementor .elementor-button,
+body.cc-skin-flavors-unfolded .elementor-button,
+body.cc-skin-flavors-unfolded .elementor .elementor-button{
+  background: var(--cc-accent) !important;
+  border-color: var(--cc-accent) !important;
+  color: #fff !important;
+  border-radius: 12px;
+}
+
+/* 5) Togli i bianchi interni di Elementor sulle landing */
+body.cc-skin-flavors .elementor-section,
+body.cc-skin-flavors .elementor-container,
+body.cc-skin-flavors .elementor-column,
+body.cc-skin-flavors .elementor-widget-wrap,
+body.cc-skin-flavors-unfolded .elementor-section,
+body.cc-skin-flavors-unfolded .elementor-container,
+body.cc-skin-flavors-unfolded .elementor-column,
+body.cc-skin-flavors-unfolded .elementor-widget-wrap{
+  background: transparent !important;
+}
+
+/* 6) Header sticky pulito */
+body.cc-skin-flavors .site-header,
+body.cc-skin-flavors .site-header .elementor-sticky--effects,
+body.cc-skin-flavors-unfolded .site-header,
+body.cc-skin-flavors-unfolded .site-header .elementor-sticky--effects{
+  background: #fff;
+  box-shadow: 0 10px 24px rgba(17,24,39,.08);
+}
+
+/* 7) Tag/pillole stile mockup */
+body.cc-skin-flavors .tag,
+body.cc-skin-flavors-unfolded .tag{
+  background: var(--cc-yellow);
+  color:#111;
+}

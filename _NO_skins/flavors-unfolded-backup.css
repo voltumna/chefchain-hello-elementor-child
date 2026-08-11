@@ -1,0 +1,6 @@
+/* Flavors Unfolded */
+body.cc-skin-flavors { background: var(--cc-bg); color: var(--cc-text); }
+body.cc-skin-flavors h1,
+body.cc-skin-flavors h2,
+body.cc-skin-flavors h3 { color: var(--cc-brand); }
+body.cc-skin-flavors .tag { background: var(--cc-yellow); color:#111; }

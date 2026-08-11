@@ -1,0 +1,1909 @@
+<?php
+// ———————————————————————————————————————————
+// Hyperledger integration (login → authorize)
+function cc_call_external_api_after_login($user_login, $user) {
+    $api_url = 'http://cc-be-6:8080/api/account/authorize';
+    $user_data = get_user_by('login', $user_login);
+    if (!$user_data) return false;
+
+    $credentials = base64_encode($user_data->user_email . ':' . $user_data->user_pass);
+    $headers = [
+        'Authorization' => 'Basic ' . $credentials,
+        'Content-Type'  => 'application/json',
+    ];
+    $response = wp_remote_post($api_url, ['method'=>'POST','headers'=>$headers]);
+
+    if (is_wp_error($response)) {
+        error_log('[CC AUTH] wp_remote_post error: ' . $response->get_error_message());
+        return false;
+    }
+    $response_headers = wp_remote_retrieve_headers($response);
+    return isset($response_headers['authorization']) ? $response_headers['authorization'] : false;
+}
+add_action('wp_login', 'cc_call_external_api_after_login', 10, 2);
+
+// AJAX: fetch JWT once per session
+function cc_get_authorization_token() {
+    if (!is_user_logged_in()) {
+        wp_send_json_error('Utente not authenticated');
+    }
+    $user = wp_get_current_user();
+    $token = cc_call_external_api_after_login($user->user_login, $user);
+    if ($token) {
+        wp_send_json_success(['jwt_auth' => $token]);
+    }
+    wp_send_json_error('Token not found');
+}
+add_action('wp_ajax_get_authorization_token', 'cc_get_authorization_token');
+add_action('wp_ajax_nopriv_get_authorization_token', 'cc_get_authorization_token');
+
+// Enqueue script per salvare JWT in sessionStorage (frontend + admin)
+function cc_enqueue_jwt_script() {
+    if (!is_user_logged_in()) return;
+    wp_enqueue_script('jquery');
+    wp_add_inline_script('jquery', '
+        jQuery(function($){
+            /* if (sessionStorage.getItem("jwt_auth") === null) { */
+                $.post("'.esc_js(admin_url('admin-ajax.php')).'", {action:"get_authorization_token"})
+                 .done(function(resp){
+                     if (resp && resp.success && resp.data && resp.data.jwt_auth) {
+                         sessionStorage.setItem("jwt_auth", resp.data.jwt_auth);
+                         console.log("JWT saved in sessionStorage");
+                     }
+                 });
+            /* } */
+        });
+    ');
+}
+add_action('wp_enqueue_scripts', 'cc_enqueue_jwt_script');
+add_action('admin_enqueue_scripts', 'cc_enqueue_jwt_script');
+
+// Login page: pulizia token quando si arriva da logout
+add_action('login_enqueue_scripts', function () {
+    wp_enqueue_script('jquery');
+    wp_add_inline_script('jquery', '
+        jQuery(function($){
+            if (window.location.href.indexOf("loggedout=true") !== -1) {
+                sessionStorage.removeItem("jwt_auth");
+            }
+            // rimuovi token al click su "Log In"
+            $(document).on("click", "#loginform [type=submit]", function(){
+                sessionStorage.removeItem("jwt_auth");
+            });
+        });
+    ');
+});
+
+// ———————————————————————————————————————————
+// Utility shortcodes
+function cc_current_user_first_name() {
+    if (!is_user_logged_in()) return 'Guest';
+    $u = wp_get_current_user();
+    $first = trim($u->first_name);
+    return $first !== '' ? $first : $u->display_name;
+}
+add_shortcode('current_user_first_name', 'cc_current_user_first_name');
+
+// ———————————————————————————————————————————
+// Landingpage: rewrite + query var
+/**
+ * Landingpage: rewrite + query var + one-time flush
+ */
+add_action('init', function(){
+    add_rewrite_tag('%company_slug%', '([^/]+)');
+    add_rewrite_rule('^landingpage/([^/]+)/?$', 'index.php?pagename=landingpage&company_slug=$matches[1]', 'top');
+});
+add_filter('query_vars', function($vars){ $vars[]='company_slug'; return $vars; });
+
+// use the new var
+function cc_current_company_slug() {
+    $slug = get_query_var('company_slug');
+    if (!empty($slug)) return sanitize_title($slug);
+    // fallback parse (keeps working even if rewrites fail)
+    $path = trim(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH), '/');
+    $segments = explode('/', $path);
+    $i = array_search('landingpage', $segments, true);
+    if ($i !== false && isset($segments[$i+1]) && $segments[$i+1] !== '') {
+        return sanitize_title($segments[$i+1]);
+    }
+    return '';
+}
+
+
+
+/**
+ * Resolve company data by slug from Company CPT; fallback to legacy usermeta if needed
+ */
+function cc_get_company_data($slug) {
+    $slug = sanitize_title($slug);
+
+    // 1) Try company CPT by post_name (slug)
+    $company = get_page_by_path($slug, OBJECT, 'company');
+
+    // 2) Fallback: try by title exact (case insensitive)
+    if (!$company) {
+        $found = get_posts([
+            'post_type'      => 'company',
+            'title'          => $slug,
+            'posts_per_page' => 1,
+            'suppress_filters' => false,
+        ]);
+        if ($found) $company = $found[0];
+    }
+
+    if ($company) {
+        $company_id = $company->ID;
+        $owner_id   = (int) $company->post_author;
+
+        // Prefer CPT meta; fallback to owner’s UM files if empty
+        $logo  = get_post_meta($company_id, 'company_logo', true);
+        $cover = get_post_meta($company_id, 'company_landscape', true);
+
+        if (!$logo && $owner_id)  $logo  = get_user_meta($owner_id, 'profile_photo', true);
+        if (!$cover && $owner_id) $cover = get_user_meta($owner_id, 'cover_photo', true);
+
+        return [
+            'company_name'  => get_the_title($company_id),
+            'coc_number'    => get_post_meta($company_id, 'company_coc', true),
+            'address'       => get_post_meta($company_id, 'company_address', true),
+            'email'         => get_post_meta($company_id, 'company_email', true),
+            'website'       => get_post_meta($company_id, 'company_website', true),
+            'logo'          => $logo,
+            'cover'         => $cover,
+            'description'   => get_post_meta($company_id, 'company_desc', true),
+            'company_type'  => get_post_meta($company_id, 'company_type', true),
+            'company_skin'  => get_post_meta($company_id, 'company_skin', true),
+        ];
+    }
+
+    /*** Legacy fallback (pre-CPT) — if you still need it ***/
+    global $wpdb;
+    $user_id = $wpdb->get_var($wpdb->prepare(
+        "SELECT user_id FROM $wpdb->usermeta WHERE meta_key='billing_company' AND meta_value=%s LIMIT 1",
+        $slug
+    ));
+    if (!$user_id) return null;
+
+    $user       = get_userdata($user_id);
+    $upload_dir = wp_upload_dir();
+    $base_url   = trailingslashit($upload_dir['baseurl']) . 'ultimatemember/' . $user_id . '/';
+
+    $logo_file  = get_user_meta($user_id, 'profile_photo', true);
+    $cover_file = get_user_meta($user_id, 'cover_photo', true);
+
+    $logo_url  = $logo_file  ? (filter_var($logo_file, FILTER_VALIDATE_URL)  ? $logo_file  : $base_url . $logo_file ) : '';
+    $cover_url = $cover_file ? (filter_var($cover_file, FILTER_VALIDATE_URL) ? $cover_file : $base_url . $cover_file) : '';
+
+    return [
+        'company_name' => get_user_meta($user_id, 'billing_company', true),
+        'coc_number'   => get_user_meta($user_id, 'coc_number', true),
+        'address'      => trim(implode(', ', array_filter([
+            get_user_meta($user_id, 'billing_address_1', true),
+            get_user_meta($user_id, 'billing_address_2', true),
+            get_user_meta($user_id, 'billing_city', true),
+            get_user_meta($user_id, 'billing_postcode', true),
+            get_user_meta($user_id, 'billing_country', true),
+        ])), ', '),
+        'email'        => $user ? $user->user_email : '',
+        'website'      => get_user_meta($user_id, 'company_website', true),
+        'logo'         => $logo_url,
+        'cover'        => $cover_url,
+        'description'  => get_user_meta($user_id, 'description', true) ?: '',
+        'company_type' => '',   // unknown in legacy
+        'company_skin' => '',   // unknown in legacy
+    ];
+}
+
+/**
+ * Shortcode: [company field="logo|cover|company_name|description|address|email|website|company_type|company_skin|coc_number"]
+ * Automatically renders <img> for logo/cover; text/HTML otherwise.
+ */
+add_shortcode('company', function($atts){
+    $a = shortcode_atts(['field'=>'company_name'], $atts);
+
+    $slug = cc_current_company_slug();
+    if (!$slug) return '';
+
+    $data = cc_get_company_data($slug);
+    if (!$data) return '';
+
+    $f = $a['field'];
+    if (in_array($f, ['logo','cover'], true) && !empty($data[$f])) {
+        return '<img src="'.esc_url($data[$f]).'" alt="'.esc_attr($data['company_name']).'">';
+    }
+    if ($f === 'description' && !empty($data['description'])) {
+        return wp_kses_post($data['description']);
+    }
+    return isset($data[$f]) ? esc_html($data[$f]) : '';
+});
+
+//-----CF7 
+add_filter('wpcf7_mail_tag_replaced', function($replaced, $submitted, $html, $mail_tag) {
+    $name = $mail_tag->field_name();
+
+    if ($name === 'inviter-company-logo') {
+        $url = trim((string) $submitted);
+        if (!$url) return '';
+        return esc_url($url);
+    }
+
+    if ($name === 'inviter-company-brackets') {
+        $s = WPCF7_Submission::get_instance();
+        $d = $s ? $s->get_posted_data() : [];
+        $company = trim((string)($d['inviter-company'] ?? ''));
+        return $company !== '' ? ' (' . $company . ')' : '';
+    }
+
+    return $replaced;
+}, 10, 4);
+
+add_filter('wpcf7_special_mail_tags', function($out, $name){
+    if ($name === 'inviter-company-logo-html') {
+        $s = WPCF7_Submission::get_instance();
+        $d = $s ? $s->get_posted_data() : [];
+
+        $logo = trim((string)($d['inviter-company-logo'] ?? ''));
+        $company = trim((string)($d['inviter-company'] ?? ''));
+
+        if (!$logo) return '';
+
+        return '<img src="' . esc_url($logo) . '" alt="' . esc_attr($company ?: 'Company') . '" style="max-height:28px;max-width:220px;">';
+    }
+
+    if ($name === 'inviter-company-line') {
+        $inviter = trim((string)($d['inviter-name'] ?? ''));
+        $company = trim((string)($d['inviter-company'] ?? ''));
+        if (!$inviter) return 'You have been invited to join the ChefChain community.';
+        return 'You have been invited by <strong>' . esc_html($inviter) . '</strong>' . ($company ? ' (' . esc_html($company) . ')' : '') . ' to join the ChefChain community of producers and farmers on a mission to bring transparency to the food system using the power of blockchain.';
+    }
+
+    return $out;
+}, 10, 2);
+
+add_filter('wpcf7_posted_data', function($data) {
+    if (!is_user_logged_in()) {
+        return $data;
+    }
+
+    $u = wp_get_current_user();
+
+    $data['user-email'] = $u->user_email;
+
+    $name = trim(($u->first_name ?? '') . ' ' . ($u->last_name ?? ''));
+    if ($name === '') {
+        $name = $u->display_name ?: $u->user_login;
+    }
+    $data['inviter-name'] = $name;
+
+    $company = get_user_meta($u->ID, 'company_name', true);
+    if (!$company) $company = get_user_meta($u->ID, 'billing_company', true);
+    if (!$company) $company = get_user_meta($u->ID, 'organization', true);
+    $data['inviter-company'] = $company;
+
+    $logo_url = trim((string) get_user_meta($u->ID, 'company_logo_url', true));
+
+    if (!$logo_url) {
+        $logo_id = (int) get_user_meta($u->ID, 'company_logo', true);
+        if ($logo_id) {
+            $tmp = wp_get_attachment_url($logo_id);
+            if ($tmp) $logo_url = $tmp;
+        }
+    }
+
+    if (!$logo_url && function_exists('um_get_user_avatar_url')) {
+        $tmp = um_get_user_avatar_url($u->ID);
+        if ($tmp) $logo_url = $tmp;
+    }
+
+    if (!$logo_url) {
+        $profile_photo = get_user_meta($u->ID, 'profile_photo', true);
+        if ($profile_photo) {
+            if (filter_var($profile_photo, FILTER_VALIDATE_URL)) {
+                $logo_url = $profile_photo;
+            } elseif (function_exists('UM') && method_exists(UM()->uploader(), 'get_upload_user_base_url')) {
+                $logo_url = trailingslashit(UM()->uploader()->get_upload_user_base_url($u->ID)) . ltrim($profile_photo, '/');
+            }
+        }
+    }
+
+    if (!$logo_url) $logo_url = get_site_icon_url(128);
+    if (!$logo_url) $logo_url = 'https://chefchain.org/ch3fch41n/wp-content/uploads/2024/04/fnf-01-e1713734648670.png';
+
+    $data['inviter-company-logo'] = esc_url_raw($logo_url);
+
+    return $data;
+}, 20);
+
+// ———————————————————————————————————————————
+// CF7: hidden fields (owner + inviter + logo) + logging
+add_filter('wpcf7_form_hidden_fields', function($fields){
+    if (!is_user_logged_in()) {
+        $fields['user-email'] = '';
+        return $fields;
+    }
+    $u = wp_get_current_user();
+
+    $fields['user-email'] = $u->user_email;
+
+    $name = trim(($u->first_name ?? '') . ' ' . ($u->last_name ?? ''));
+    if ($name === '') $name = $u->display_name ?: $u->user_login;
+    $fields['inviter-name'] = $name;
+
+    $company = get_user_meta($u->ID, 'company_name', true);
+    if (!$company) $company = get_user_meta($u->ID, 'billing_company', true);
+    if (!$company) $company = get_user_meta($u->ID, 'organization', true);
+    $fields['inviter-company'] = $company;
+
+	$logo_url = '';
+
+	// 1) explicit custom company logo URL
+	$logo_url = trim((string) get_user_meta($u->ID, 'company_logo_url', true));
+
+	// 2) attachment-based company logo
+	if (!$logo_url) {
+		$logo_id = (int) get_user_meta($u->ID, 'company_logo', true);
+		if ($logo_id) {
+			$tmp = wp_get_attachment_url($logo_id);
+			if ($tmp) $logo_url = $tmp;
+		}
+	}
+
+	// 3) Ultimate Member profile photo
+	if (!$logo_url && function_exists('um_get_user_avatar_url')) {
+		$tmp = um_get_user_avatar_url($u->ID);
+		if ($tmp) $logo_url = $tmp;
+	}
+
+	// 4) Ultimate Member profile_photo meta fallback
+	if (!$logo_url) {
+		$profile_photo = get_user_meta($u->ID, 'profile_photo', true);
+		if ($profile_photo) {
+			if (filter_var($profile_photo, FILTER_VALIDATE_URL)) {
+				$logo_url = $profile_photo;
+			} elseif (function_exists('UM') && method_exists(UM()->uploader(), 'get_upload_user_base_url')) {
+				$logo_url = trailingslashit(UM()->uploader()->get_upload_user_base_url($u->ID)) . ltrim($profile_photo, '/');
+			}
+		}
+	}
+
+	// 5) site fallback
+	if (!$logo_url) $logo_url = get_site_icon_url(128);
+	if (!$logo_url) $logo_url = 'https://chefchain.org/ch3fch41n/wp-content/uploads/2024/04/fnf-01-e1713734648670.png';
+
+$fields['inviter-company-logo'] = esc_url_raw($logo_url);
+
+    return $fields;
+}, 50);
+
+add_action('wpcf7_before_send_mail', function(){
+    if ($s = WPCF7_Submission::get_instance()) {
+        $d = $s->get_posted_data();
+        error_log('[CF7] user-email=' . ($d['user-email'] ?? 'MISSING'));
+    }
+});
+
+// Special tag: [inviter-company-brackets]
+add_filter('wpcf7_special_mail_tags', function($out, $name){
+    if ($name === 'inviter-company-brackets') {
+        $s = WPCF7_Submission::get_instance();
+        $d = $s ? $s->get_posted_data() : [];
+        $company = trim($d['inviter-company'] ?? '');
+        return $company !== '' ? ' (' . $company . ')' : '';
+    }
+    return $out;
+}, 10, 2);
+
+// Special tag: [invitation-link]
+add_filter('wpcf7_special_mail_tags', function($out, $name){
+    if ($name === 'invitation-link') {
+        $s = WPCF7_Submission::get_instance();
+        $d = $s ? $s->get_posted_data() : [];
+        $invitee = isset($d['invitee-email']) ? sanitize_email($d['invitee-email']) : '';
+        $owner   = isset($d['user-email'])    ? sanitize_email($d['user-email'])    : '';
+        $link = add_query_arg(['invited'=>$invitee,'by'=>$owner], home_url('/register/'));
+        return esc_url($link);
+    }
+    return $out;
+}, 10, 2);
+
+// delete invites when registered
+add_action('um_registration_complete', function($user_id, $submitted_data = [], $form_data = []) {
+    global $wpdb;
+
+    $user = get_userdata($user_id);
+    if (!$user || empty($user->user_email)) {
+        return;
+    }
+
+    $registered_email = strtolower(trim($user->user_email));
+    if ($registered_email === '') {
+        return;
+    }
+
+    $form_id = 2359; // your invitation CF7 form ID
+
+    $has_col = function($t, $name) use ($wpdb) {
+        return (bool) $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM `$t` LIKE %s", $name));
+    };
+
+    $detect_schema = function($t) use ($wpdb) {
+        $cols  = (array) $wpdb->get_col("SHOW COLUMNS FROM `$t`");
+        $lower = array_map('strtolower', $cols);
+
+        if (in_array('data_id', $lower, true) && in_array('name', $lower, true) && in_array('value', $lower, true)) {
+            return 'VDATA';
+        }
+
+        if (
+            (in_array('form_value', $lower, true) || in_array('data', $lower, true) || in_array('fields', $lower, true) || in_array('payload', $lower, true) || in_array('content', $lower, true) || in_array('meta', $lower, true)) &&
+            (in_array('form_post_id', $lower, true) || in_array('cf7_id', $lower, true) || in_array('form_id', $lower, true) || in_array('post_id', $lower, true))
+        ) {
+            return 'CFDB7';
+        }
+
+        if (in_array('form_value', $lower, true) || in_array('data', $lower, true) || in_array('fields', $lower, true) || in_array('payload', $lower, true) || in_array('content', $lower, true) || in_array('meta', $lower, true)) {
+            return 'ROWJSON';
+        }
+
+        return '';
+    };
+
+    $json_col_for = function($t) use ($has_col) {
+        foreach (['form_value','data','fields','payload','content','meta'] as $c) {
+            if ($has_col($t, $c)) return $c;
+        }
+        return null;
+    };
+
+    $id_col_for = function($t) use ($has_col) {
+        foreach (['form_post_id','cf7_id','form_id','post_id'] as $c) {
+            if ($has_col($t, $c)) return $c;
+        }
+        return null;
+    };
+
+    $found_schema = '';
+    $table = '';
+    $best_count = -1;
+
+    $tables = (array) $wpdb->get_col('SHOW TABLES');
+    foreach ($tables as $t) {
+        if (preg_match('/_options$|_posts$|_postmeta$|_users$|_usermeta$|_terms$|_termmeta$|_term_taxonomy$|_term_relationships$/', $t)) {
+            continue;
+        }
+
+        $schema = $detect_schema($t);
+        if (!$schema) {
+            continue;
+        }
+
+        $count = 0;
+
+        if ($schema === 'VDATA') {
+            if ($has_col($t, 'name') && $has_col($t, 'value')) {
+                $params = [];
+                $sql = "SELECT COUNT(DISTINCT data_id) FROM `$t` WHERE name='invitee-email'";
+                if ($has_col($t, 'cf7_id') && $form_id) {
+                    $sql .= " AND cf7_id=%d";
+                    $params[] = $form_id;
+                }
+                $count = $params ? (int) $wpdb->get_var($wpdb->prepare($sql, $params)) : (int) $wpdb->get_var($sql);
+            }
+        } else {
+            $data_col = $json_col_for($t);
+            if ($data_col) {
+                $params = ["%invitee-email%"];
+                $id_col = $id_col_for($t);
+                $sql = "SELECT COUNT(*) FROM `$t` WHERE `$data_col` LIKE %s";
+                if ($id_col && $form_id) {
+                    $sql .= " AND `$id_col`=%d";
+                    $params[] = $form_id;
+                }
+                $count = (int) $wpdb->get_var($wpdb->prepare($sql, $params));
+            }
+        }
+
+        if ($count > $best_count) {
+            $best_count = $count;
+            $table = $t;
+            $found_schema = $schema;
+        }
+    }
+
+    if (!$table || !$found_schema) {
+        error_log('[INVITES CLEANUP] No matching invite table found.');
+        return;
+    }
+
+    if ($found_schema === 'VDATA') {
+        $params = ['invitee-email', $registered_email];
+        $sql = "SELECT DISTINCT data_id FROM `$table` WHERE name=%s AND LOWER(value)=%s";
+
+        if ($has_col($table, 'cf7_id') && $form_id) {
+            $sql .= " AND cf7_id=%d";
+            $params[] = $form_id;
+        }
+
+        $data_ids = (array) $wpdb->get_col($wpdb->prepare($sql, $params));
+
+        foreach ($data_ids as $data_id) {
+            $wpdb->delete($table, ['data_id' => (int) $data_id], ['%d']);
+        }
+
+        error_log('[INVITES CLEANUP] Deleted VDATA invites for ' . $registered_email . ' from ' . $table . ' count=' . count($data_ids));
+    } else {
+        $data_col = $json_col_for($table);
+        $id_col   = $id_col_for($table);
+
+        if (!$data_col) {
+            error_log('[INVITES CLEANUP] No JSON column found in ' . $table);
+            return;
+        }
+
+        $where = "`$data_col` LIKE %s";
+        $params = ['%' . $wpdb->esc_like($registered_email) . '%'];
+
+        if ($id_col && $form_id) {
+            $where .= " AND `$id_col`=%d";
+            $params[] = $form_id;
+        }
+
+        $sql = "SELECT * FROM `$table` WHERE $where";
+        $rows = (array) $wpdb->get_results($wpdb->prepare($sql, $params));
+
+        foreach ($rows as $row) {
+            $row_arr = (array) $row;
+            $primary_id = $row_arr['id'] ?? $row_arr['ID'] ?? null;
+            if ($primary_id) {
+                $wpdb->delete($table, ['id' => (int) $primary_id], ['%d']);
+            }
+        }
+
+        error_log('[INVITES CLEANUP] Deleted JSON invites for ' . $registered_email . ' from ' . $table . ' count=' . count($rows));
+    }
+}, 10, 3);
+
+
+// check email for invites to avoid duplicates
+add_filter('wpcf7_validate_email*', 'chefchain_validate_invitee_email_not_registered', 20, 2);
+add_filter('wpcf7_validate_email',  'chefchain_validate_invitee_email_not_registered', 20, 2);
+
+function chefchain_validate_invitee_email_not_registered($result, $tag) {
+    $tag_name = is_object($tag) && isset($tag->name) ? $tag->name : '';
+
+    if ($tag_name !== 'invitee-email') {
+        return $result;
+    }
+
+    $email = isset($_POST['invitee-email']) ? sanitize_email(wp_unslash($_POST['invitee-email'])) : '';
+    if (!$email) {
+        return $result;
+    }
+
+    if (get_user_by('email', $email)) {
+        $result->invalidate($tag, 'This email is already registered. No invitation is needed.');
+    }
+
+    return $result;
+}
+
+add_action('wp_ajax_chefchain_check_invitee_email', 'chefchain_check_invitee_email');
+add_action('wp_ajax_nopriv_chefchain_check_invitee_email', 'chefchain_check_invitee_email');
+
+function chefchain_check_invitee_email() {
+    $email = isset($_POST['email']) ? sanitize_email(wp_unslash($_POST['email'])) : '';
+    wp_send_json_success([
+        'exists' => $email ? (bool) get_user_by('email', $email) : false,
+    ]);
+}
+
+// Elenco inviti: [chefchain_pending_invites form="2359" debug="1"]
+add_shortcode('chefchain_pending_invites', function ($atts = []) {
+    if (!is_user_logged_in()) return '<p><em>Please log in to see your invitations.</em></p>';
+
+    global $wpdb, $post;
+    $a = shortcode_atts([
+        'table' => '',
+        'form'  => '',
+        'show'  => '',
+        'debug' => '',
+    ], $atts);
+
+    $current_user = wp_get_current_user();
+    $user_email   = strtolower($current_user->user_email);
+    $show_all     = strtolower($a['show']) === 'all';
+    $debug        = $a['debug'] === '1';
+
+    $form_id = $a['form'] !== '' ? (int)$a['form'] : null;
+    if (!$form_id && isset($post->post_content)) {
+        if (preg_match('/\[contact-form-7[^\]]*id="([0-9]+)"[^\]]*\]/', $post->post_content, $m)) $form_id = (int)$m[1];
+        if (!$form_id && preg_match('/\[contact-form-7[^\]]*title="([^"]+)"[^\]]*\]/', $post->post_content, $m)) {
+            $form = get_page_by_title($m[1], OBJECT, 'wpcf7_contact_form');
+            if ($form) $form_id = (int)$form->ID;
+        }
+    }
+
+    $has_col = function($t, $name) use ($wpdb) {
+        return (bool) $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM `$t` LIKE %s", $name));
+    };
+    $detect_schema = function($t) use ($wpdb) {
+        $cols  = (array)$wpdb->get_col("SHOW COLUMNS FROM `$t`");
+        $lower = array_map('strtolower', $cols);
+        if (in_array('data_id',$lower,true) && in_array('name',$lower,true) && in_array('value',$lower,true)) return 'VDATA';
+        if ((in_array('form_value',$lower,true) || in_array('data',$lower,true) || in_array('fields',$lower,true) || in_array('payload',$lower,true) || in_array('content',$lower,true) || in_array('meta',$lower,true))
+         && (in_array('form_post_id',$lower,true) || in_array('cf7_id',$lower,true) || in_array('form_id',$lower,true) || in_array('post_id',$lower,true))) return 'CFDB7';
+        if (in_array('form_value',$lower,true) || in_array('data',$lower,true) || in_array('fields',$lower,true) || in_array('payload',$lower,true) || in_array('content',$lower,true) || in_array('meta',$lower,true)) return 'ROWJSON';
+        return '';
+    };
+    $json_col_for = function($t) use ($has_col) {
+        foreach (['form_value','data','fields','payload','content','meta'] as $c) if ($has_col($t,$c)) return $c;
+        return null;
+    };
+    $id_col_for = function($t) use ($has_col) {
+        foreach (['form_post_id','cf7_id','form_id','post_id'] as $c) if ($has_col($t,$c)) return $c;
+        return null;
+    };
+
+    $found_schema = '';
+    $table = '';
+    $reason = '';
+
+    if ($a['table'] !== '') {
+        $table = $a['table'];
+        $found_schema = $detect_schema($table);
+        $reason = 'forced';
+    } else {
+        $best_count = -1;
+        $best = ['table'=>'','schema'=>'','why'=>''];
+        $tables = (array) $wpdb->get_col('SHOW TABLES');
+        foreach ($tables as $t) {
+            if (preg_match('/_options$|_posts$|_postmeta$|_users$|_usermeta$|_terms$|_termmeta$|_term_taxonomy$|_term_relationships$/', $t)) continue;
+            $schema = $detect_schema($t);
+            if (!$schema) continue;
+
+            $count = 0;
+            if ($schema === 'VDATA') {
+                if ($has_col($t,'name') && $has_col($t,'value')) {
+                    $params = [];
+                    $sql = "SELECT COUNT(DISTINCT data_id) FROM `$t` WHERE name='invitee-email'";
+                    if ($has_col($t,'cf7_id') && $form_id) { $sql .= " AND cf7_id=%d"; $params[]=$form_id; }
+                    $count = $params ? (int)$wpdb->get_var($wpdb->prepare($sql,$params)) : (int)$wpdb->get_var($sql);
+                }
+            } else {
+                $data_col = $json_col_for($t);
+                if ($data_col) {
+                    $params = ["%invitee-email%"];
+                    $id_col = $id_col_for($t);
+                    $sql = "SELECT COUNT(*) FROM `$t` WHERE `$data_col` LIKE %s";
+                    if ($id_col && $form_id) { $sql .= " AND `$id_col`=%d"; $params[]=$form_id; }
+                    $count = (int)$wpdb->get_var($wpdb->prepare($sql,$params));
+                }
+            }
+            if ($count > $best_count) { $best_count = $count; $best = ['table'=>$t,'schema'=>$schema,'why'=>"matches:$count"]; }
+        }
+        if ($best_count >= 0) { $table = $best['table']; $found_schema = $best['schema']; $reason = $best['why']; }
+    }
+
+    if (!$table || !$found_schema) return '<p><em>Advanced CF7 DB table not found (try: form="ID" or table="...").</em></p>';
+
+    $decode_payload = function($payload) {
+        if (is_array($payload)) return $payload;
+        $maybe = @maybe_unserialize($payload); if (is_array($maybe)) return $maybe;
+        $json  = json_decode($payload, true);  if (is_array($json))  return $json;
+        $qs = html_entity_decode((string)$payload, ENT_QUOTES); parse_str($qs, $out);
+        return is_array($out) ? $out : [];
+    };
+
+    ob_start();
+    if ($debug) {
+        echo '<pre style="background:#f8fafc;border:1px solid #e5e7eb;padding:8px;margin:0 0 12px 0;">';
+        echo 'Table: ' . esc_html($table) . ' | Schema: ' . esc_html($found_schema) . ' | FormID: ' . esc_html($form_id ?: 'n/a') . ' | ShowAll: ' . ($show_all?'yes':'no') . ' | PickedBy: ' . esc_html($reason);
+        echo '</pre>';
+    } ?>
+    <style>
+      .chefchain-invites{width:100%;border-collapse:collapse;margin:20px 0}
+      .chefchain-invites th,.chefchain-invites td{border:1px solid #e3e6ea;padding:10px;vertical-align:top;font-size:14px}
+      .chefchain-invites th{background:#f7f9fc;text-align:left}
+      .chefchain-badge{display:inline-block;padding:2px 8px;border-radius:12px;border:1px solid #ccd6e0;font-size:12px}
+      .chefchain-note{color:#6b7280;font-size:12px;margin-top:6px}
+    </style>
+    <h3>Pending invitations</h3>
+    <table class="chefchain-invites">
+      <thead><tr><th>Sent</th><th>Invitee</th><th>Email</th><th>Status</th></tr></thead>
+      <tbody>
+    <?php
+
+    $printed = 0;
+
+    if ($found_schema === 'VDATA') {
+        $params = [];
+        $sql = "SELECT DISTINCT data_id FROM `$table` WHERE name='invitee-email'";
+        if ($has_col($table,'cf7_id') && $form_id) { $sql .= " AND cf7_id=%d"; $params[]=$form_id; }
+        $sql .= " ORDER BY data_id DESC LIMIT 200";
+        $data_ids = $params ? (array)$wpdb->get_col($wpdb->prepare($sql,$params)) : (array)$wpdb->get_col($sql);
+
+        foreach ($data_ids as $data_id) {
+            $rows = (array)$wpdb->get_results($wpdb->prepare("SELECT name,value FROM `$table` WHERE data_id=%d", $data_id));
+            $map=[]; foreach ($rows as $r) $map[$r->name]=$r->value;
+
+            if (!$show_all) {
+                $owner = strtolower($map['user-email'] ?? '');
+                if ($owner !== $user_email) continue;
+            }
+
+            $sent  = $map['submit_time']   ?? '';
+            $name  = $map['invitee-name']  ?? '';
+            $email = $map['invitee-email'] ?? '';
+            if ($message==='') foreach ($map as $k=>$v) if (stripos($k,'textarea')===0) { $message=$v; break; }
+
+            echo '<tr><td>'.esc_html($sent).'</td><td>'.esc_html($name).'</td><td><a href="mailto:'.esc_attr($email).'">'.esc_html($email).'</a></td><td><span class="chefchain-badge">Pending</span></td></tr>';
+            if (++$printed>=200) break;
+        }
+
+    } else {
+        $id_col   = $id_col_for($table);
+        $data_col = $json_col_for($table);
+        $time_col = $has_col($table,'submit_time') ? 'submit_time' : null;
+
+        if ($data_col) {
+            $where  = "`$data_col` LIKE '%invitee-email%'";
+            $params = [];
+            if ($id_col && $form_id) { $where .= " AND `$id_col`=%d"; $params[]=$form_id; }
+
+            $sql = "SELECT `$data_col` as payload".($time_col?", `$time_col` as submit_time":"")
+                 . " FROM `$table` WHERE $where ORDER BY ".($time_col?"`$time_col` DESC":"1 DESC")." LIMIT 500";
+            $rows = $params ? $wpdb->get_results($wpdb->prepare($sql,$params)) : $wpdb->get_results($sql);
+
+            foreach ((array)$rows as $row) {
+                $norm = [];
+                foreach ($decode_payload($row->payload) as $k=>$v) $norm[strtolower(trim($k))]= is_array($v)?implode(', ',$v):$v;
+
+                if (!$show_all) {
+                    $owner = strtolower($norm['user-email'] ?? $norm['useremail'] ?? '');
+                    if ($owner !== $user_email) continue;
+                }
+
+                $sent    = $time_col ? ($row->submit_time ?? '') : '';
+                $name    = $norm['invitee-name']  ?? '';
+                $email   = $norm['invitee-email'] ?? '';
+                if ($message==='') foreach ($norm as $k=>$v){ if (strpos($k,'textarea')===0){ $message=$v; break; } }
+
+                echo '<tr><td>'.esc_html($sent).'</td><td>'.esc_html($name).'</td><td><a href="mailto:'.esc_attr($email).'">'.esc_html($email).'</a></td><td><span class="chefchain-badge">Pending</span></td></tr>';
+                if (++$printed>=200) break;
+            }
+        }
+    }
+
+    if ($printed===0) echo '<tr><td colspan="5"><em>No invitations yet.</em></td></tr>';
+
+    echo '</tbody></table><p class="chefchain-note">Showing your last invitations for this form.</p>';
+    return ob_get_clean();
+});
+
+// ———————————————————————————————————————————
+// CF7: popup PREVIEW (hide submit; modal con Cancel/Send)
+add_action('wp_enqueue_scripts', function () {
+    wp_enqueue_script('jquery');
+
+    $css = '
+    .cc-modal-overlay{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;z-index:99999}
+    .cc-modal{position:fixed;inset:0;display:none;z-index:100000;align-items:center;justify-content:center}
+    .cc-card{width:640px;max-width:92vw;background:#fff;border-radius:12px;box-shadow:0 20px 50px rgba(0,0,0,.25);overflow:hidden;font-family:Arial,Helvetica,sans-serif}
+    .cc-hd{padding:16px 18px;border-bottom:1px solid #e6ebf1;display:flex;justify-content:space-between;align-items:center}
+    .cc-hd img{max-height:26px}
+    .cc-bd{padding:24px 22px;color:#1f2937;font-size:15px;line-height:1.6}
+    .cc-ft{padding:14px 18px;border-top:1px solid #e6ebf1;display:flex;gap:10px;justify-content:flex-end}
+    .cc-btn{padding:10px 16px;border-radius:8px;border:1px solid #d1d5db;background:#fff;cursor:pointer}
+    .cc-btn-primary{background:#2563eb;color:#fff;border-color:#2563eb}
+    .cc-btn-secondary{background:#f3f4f6;border-color:#d1d5db;color:#111827}
+    .cc-preview-btn{margin-left:8px}
+    ';
+    wp_register_style('cc-inline', false);
+    wp_enqueue_style('cc-inline');
+    wp_add_inline_style('cc-inline', $css);
+
+    $js = <<<'JS'
+jQuery(function($){
+  const CHEF_LOGO = '%%CHEF_LOGO%%';
+
+  const overlay = $('<div class="cc-modal-overlay"></div>').appendTo('body');
+  const modal   = $('<div class="cc-modal"></div>').appendTo('body');
+  const card    = $('<div class="cc-card"></div>').appendTo(modal);
+  const hd      = $(`<div class="cc-hd">
+                       <div class="cc-left"><img class="cc-company" src="" alt=""></div>
+                       <div class="cc-right"><img src="${CHEF_LOGO}" alt="ChefChain"></div>
+                     </div>`).appendTo(card);
+  const bd      = $('<div class="cc-bd"></div>').appendTo(card);
+  const ft      = $('<div class="cc-ft"></div>').appendTo(card);
+  const btnCancel = $('<button type="button" class="cc-btn">Cancel</button>').appendTo(ft);
+  const btnSend   = $('<button type="button" class="cc-btn cc-btn-primary">Send invitation</button>').appendTo(ft);
+
+  function closeModal(){
+    overlay.hide(); modal.hide();
+    $(document).off('keydown.ccmodal');
+  }
+  function fillAndShow($form){
+    const inviteeName    = $form.find('input[name="invitee-name"]').val() || 'there';
+    const inviterName    = $form.find('input[name="inviter-name"]').val() || '';
+    const inviterCompany = $form.find('input[name="inviter-company"]').val() || '';
+    const inviterLogo    = $form.find('input[name="inviter-company-logo"]').val() || CHEF_LOGO;
+
+    $('.cc-company', hd).attr('src', inviterLogo).attr('alt', inviterCompany || 'Company');
+
+    bd.html(`
+      <p>Hi <strong>${inviteeName}</strong>,</p>
+      <p>You have been invited by <strong>${inviterName || '[your name]'}</strong>${inviterCompany ? ' ('+inviterCompany+')' : ''} to join the ChefChain community of producers and farmers to bring transparency to the food system using the power of blockchain.</p>
+      <p>By adding your products on the blockchain, you'll be able to tell your product story and get the attention of caterers and chefs on our supplier landscape.</p>
+      <p>Please follow <em>the link in the email</em> to place your product on the blockchain, connect with ${inviterName || 'the inviter'} and read more.</p>
+      <p style="margin-top:18px;">Best regards,<br><strong>ChefChain Team</strong></p>
+    `);
+
+    btnCancel.off('click').on('click', () => closeModal());
+    overlay.off('click').on('click', (e) => { if (e.target === overlay[0]) closeModal(); });
+    $(document).off('keydown.ccmodal').on('keydown.ccmodal', (ev) => { if (ev.key === 'Escape') closeModal(); });
+
+    btnSend.off('click').on('click', () => {
+      closeModal();
+      $form.data('cc-confirmed', true);
+      $form.trigger('submit');
+      setTimeout(()=> $form.removeData('cc-confirmed'), 1200);
+    });
+
+    overlay.show(); modal.css('display','flex');
+  }
+
+  function prepareInviteForms(){
+    $('.wpcf7 form').each(function(){
+      const $form = $(this);
+      if ($form.data('cc-prepared')) return;
+      if ($form.find('input[name="invitee-email"]').length === 0) return;
+
+      const $submit = $form.find('input.wpcf7-submit, button.wpcf7-submit');
+      $submit.each(function(){
+        $(this).addClass('cc-submit-hidden').attr({'aria-hidden':'true','tabindex':'-1'}).prop('disabled', true).hide();
+      });
+      const $btnPrev = $('<button type="button" class="cc-btn cc-btn-secondary cc-preview-btn">Preview</button>');
+      if ($submit.length) { $btnPrev.insertAfter($submit.last()); } else { $form.append($btnPrev); }
+
+      $form.data('cc-prepared', true);
+    });
+  }
+
+$(document).on('click', '.cc-preview-btn', function(e){
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+
+  const $btn = $(this);
+  const $form = $btn.closest('form');
+  const inviteeEmail = ($form.find('input[name="invitee-email"]').val() || '').trim();
+
+  if (!inviteeEmail) {
+    alert('Please enter the invitee email first.');
+    return false;
+  }
+
+  if ($btn.data('checking')) return false;
+  $btn.data('checking', true).prop('disabled', true);
+
+  $.ajax({
+    url: '%%AJAX_URL%%',
+    type: 'POST',
+    dataType: 'json',
+    data: {
+      action: 'chefchain_check_invitee_email',
+      email: inviteeEmail
+    },
+    success: function(response){
+      if (response && response.success && response.data && response.data.exists) {
+        alert('This email is already registered. No invitation is needed.');
+        return;
+      }
+
+      fillAndShow($form);
+    },
+    error: function(){
+      alert('Could not verify the email right now. Please try again.');
+    },
+    complete: function(){
+      $btn.data('checking', false).prop('disabled', false);
+    }
+  });
+
+  return false;
+});
+/*
+  $(document).on('click', '.cc-preview-btn', function(e){
+    e.preventDefault();
+    fillAndShow($(this).closest('form'));
+  });
+*/
+
+  $(document).on('submit', '.wpcf7 form', function(e){
+    const $form = $(this);
+    if ($form.data('cc-confirmed')) return true;
+    if ($form.find('input[name="invitee-email"]').length === 0) return true;
+    e.preventDefault();
+    fillAndShow($form);
+  });
+
+  prepareInviteForms();
+  setTimeout(prepareInviteForms, 800);
+});
+JS;
+
+	$js = str_replace('%%AJAX_URL%%', esc_url(admin_url('admin-ajax.php')), $js);
+	
+    $chef_logo = 'https://chefchain.org/ch3fch41n/wp-content/uploads/2025/09/CHEFCHAIN-LOGO-lang-kopie-2048x356.png';
+    $js = str_replace('%%CHEF_LOGO%%', esc_js($chef_logo), $js);
+    wp_add_inline_script('jquery', $js);
+});
+
+// ———————————————————————————————————————————
+// Registrazione → signup su API esterna
+add_action('user_register', function($user_id){
+    $api_url = 'http://cc-be-6:8080/api/account/signup';
+    $user = get_userdata($user_id);
+    if (!$user) return;
+
+    $payload = ['email'=>$user->user_email, 'password'=>$user->user_pass];
+    $resp = wp_remote_post($api_url, [
+        'method'  => 'POST',
+        'body'    => wp_json_encode($payload),
+        'headers' => ['Content-Type'=>'application/json'],
+    ]);
+    if (is_wp_error($resp)) {
+        error_log('[CC SIGNUP] ' . $resp->get_error_message());
+    } else {
+        error_log('[CC SIGNUP] response: ' . wp_remote_retrieve_body($resp));
+    }
+}, 10, 1);
+
+
+
+
+add_action('wp_footer', function () {
+    if ( current_user_can('manage_options') ) {
+        echo '<div style="padding:1em;border:1px dashed #ccc">';
+        echo do_shortcode('[company_invites]');
+        echo '</div>';
+    }
+});
+
+// redirect company data from dashboard to own company post 
+function modify_company_menu_link($items, $args) {
+    if (!is_user_logged_in()) return $items;
+
+    $current_user = wp_get_current_user();
+
+    if (!in_array('um_custom_role_1', $current_user->roles)) {
+        return $items;
+    }
+
+    $user_companies = get_posts([
+        'post_type'      => 'company',
+        'author'         => $current_user->ID,
+        'posts_per_page' => 1,
+        'post_status'    => 'publish',
+    ]);
+
+    if (empty($user_companies)) return $items;
+
+    $company_post = $user_companies[0];
+    $company_url  = get_permalink($company_post->ID);
+
+    // Fallback se get_permalink non risolve lo slug
+    if (!$company_url || strpos($company_url, '?') !== false) {
+        $company_url = home_url('/company/' . $company_post->post_name . '/');
+    }
+
+    foreach ($items as $item) {
+        if (
+            stripos($item->title, 'Your company page') !== false ||  // ← titolo attuale nel menu
+            stripos($item->title, 'Company data') !== false ||
+            stripos($item->url, 'post_type=company') !== false ||
+            rtrim($item->url, '/') === rtrim(home_url('/company'), '/')  // ← URL pagina statica /company/
+        ) {
+            $item->url = $company_url;
+        }
+    }
+
+    return $items;
+}
+add_filter('wp_nav_menu_objects', 'modify_company_menu_link', 10, 2);
+
+// Crea un post "company" quando WP registra un nuovo utente, leggendo i valori grezzi del form UM
+add_action( 'user_register', 'cc_create_company_from_um_post', 20, 1 );
+
+function cc_create_company_from_um_post( $user_id ) {
+
+    $user = get_userdata( $user_id );
+    if ( ! $user ) {
+        return;
+    }
+
+    // 1. Recupera il valore della textbox Company dal name reale: company_name-302
+    $company_name = '';
+    if ( isset( $_POST['company_name-302'] ) && $_POST['company_name-302'] !== '' ) {
+        $company_name = sanitize_text_field( wp_unslash( $_POST['company_name-302'] ) );
+    }
+
+    if ( $company_name === '' ) {
+        $company_name = $user->display_name . ' Company';
+    }
+
+    // 2. Template scelto (lasciamo template_choice se il name è quello)
+    $template_choice = '';
+    if ( isset( $_POST['template_choice'] ) && $_POST['template_choice'] !== '' ) {
+        $template_choice = sanitize_text_field( wp_unslash( $_POST['template_choice'] ) );
+    }
+   
+
+    // 3. Evita duplicati per lo stesso utente
+    $existing = get_posts( [
+        'post_type'   => 'company',
+        'author'      => $user_id,
+        'numberposts' => 1,
+        'post_status' => 'any',
+    ] );
+    if ( ! empty( $existing ) ) {
+        return;
+    }
+
+    // 4. Crea il post Company
+    $company_id = wp_insert_post( [
+        'post_type'   => 'company',
+        'post_title'  => $company_name,
+        'post_status' => 'publish',
+        'post_author' => $user_id,
+    ] );
+
+    if ( is_wp_error( $company_id ) ) {
+        return;
+    }
+
+    update_post_meta( $company_id, 'choose_template', $template_choice );
+}
+
+// Validazione custom: company name deve essere univoco tra i post "company"
+function cc_um_validate_unique_company_name( $key, $field, $args ) {
+
+    if ( empty( $args[ $key ] ) ) {
+        return; // campo vuoto, ci pensa già UM se è required
+    }
+
+    $company_name = sanitize_text_field( $args[ $key ] );
+
+    // Cerca se esiste già un post company con quel titolo
+    $existing = get_posts( [
+        'post_type'      => 'company',
+        'title'          => $company_name,
+        'post_status'    => 'any',
+        'posts_per_page' => 1,
+        'fields'         => 'ids',
+    ] );
+
+    if ( ! empty( $existing ) ) {
+        UM()->form()->add_error(
+            $key,
+            __( 'This Company name is already registered. Please choose another one.', 'chefchain' )
+        );
+    }
+}
+add_action( 'um_custom_field_validation_company_name_unique', 'cc_um_validate_unique_company_name', 30, 3 );
+
+// passport page rewrite:
+function custom_passport_rewrite() {
+    //Register the custom query variable
+    add_rewrite_tag('%passport_id%', '([^/]+)');
+    
+    // Add the rewrite rule: /passport/<id> -> /passport/?id=<id>
+    add_rewrite_rule(
+        '^passport/([^/]+)/?$',
+        'index.php?pagename=passport&id=$matches[1]',
+        'top'
+    );
+}
+add_action('init', 'custom_passport_rewrite');
+
+add_action( 'init', 'cc_add_passport_dev_rewrite_rule' );
+function cc_add_passport_dev_rewrite_rule() {
+    add_rewrite_rule(
+        '^product-passport-copy/([^/]+)/?$',
+        'index.php?page_id=11379&passport_id=$matches[1]',
+        'top'
+    );
+}
+
+// Make sure WordPress recognizes the 'id' query variable
+function chefchain_custom_rewrites() {
+    add_rewrite_tag('%id%', '([^&]+)');
+
+    add_rewrite_rule(
+        '^passport/([^/]+)/?$',
+        'index.php?pagename=passport&id=$matches[1]',
+        'top'
+    );
+
+    add_rewrite_rule(
+        '^recipe/([^/]+)/?$',
+        'index.php?pagename=recipe&id=$matches[1]',
+        'top'
+    );
+
+    add_rewrite_rule(
+        '^dish/([^/]+)/?$',
+        'index.php?pagename=dish&id=$matches[1]',
+        'top'
+    );
+}
+add_action('init', 'chefchain_custom_rewrites');
+
+function chefchain_add_query_vars($vars) {
+    $vars[] = 'id';
+    return $vars;
+}
+add_filter('query_vars', 'chefchain_add_query_vars');
+
+// Make sure WordPress recognizes the 'id' query variable
+function custom_recipe_query_vars($vars) {
+    $vars[] = 'id';
+    return $vars;
+}
+add_filter('query_vars', 'custom_recipe_query_vars');
+
+// Funzione per override dei custom field della company
+function override_company_fields($value, $object_id, $meta_key, $single) {
+    static $company_id_cache = null;
+
+    // Non fare override se stiamo leggendo la company che è già quella del post corrente
+    if (is_singular('company') && (int)$object_id === (int)get_the_ID()) {
+        return $value;
+    }
+
+    $company_fields = [
+        'company_story_box_1',
+        'company_story_box_2',
+        'company_story_box_3',
+        'company_story_box_4',
+        'company_story_title_1',
+        'company_story_title_2',
+        'company_story_title_3',
+        'company_story_title_4',
+    ];
+
+    if (in_array($meta_key, $company_fields, true) && isset($_COOKIE['chefchain_company'])) {
+        if ($company_id_cache === null) {
+            $company_name = sanitize_text_field($_COOKIE['chefchain_company']);
+            $company = get_page_by_title($company_name, OBJECT, 'company');
+            $company_id_cache = $company ? $company->ID : false;
+        }
+
+        if ($company_id_cache) {
+            remove_filter('get_post_metadata', 'override_company_fields', 10);
+            $result = get_post_meta($company_id_cache, $meta_key, $single);
+            add_filter('get_post_metadata', 'override_company_fields', 10, 4);
+            return $result;
+        }
+    }
+
+    return $value;
+}
+
+add_filter('get_post_metadata', 'override_company_fields', 10, 4);
+
+
+// --- Helper: legge template company dal cookie ---
+function chefchain_get_company_template_from_cookie() {
+    if (empty($_COOKIE['chefchain_company'])) {
+        return 'producer_default';
+    }
+
+    $company_name = sanitize_text_field(wp_unslash($_COOKIE['chefchain_company']));
+    if ($company_name === '') {
+        return 'producer_default';
+    }
+
+    $company = get_page_by_title($company_name, OBJECT, 'company');
+    $company_id = $company ? (int) $company->ID : 0;
+
+    if (!$company_id) {
+        global $wpdb;
+        $company_id = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT ID
+             FROM {$wpdb->posts}
+             WHERE post_title = %s
+               AND post_type = 'company'
+               AND post_status IN ('publish','private')
+             LIMIT 1",
+            $company_name
+        ));
+    }
+
+    if (!$company_id) {
+        return 'producer_default';
+    }
+
+    $template = get_post_meta($company_id, 'choose_template', true);
+
+    $allowed = [
+        'back_to_the_roots',
+        'flavors_unfolded',
+        'the_transparent_table',
+        'producer_default',
+    ];
+
+    return in_array($template, $allowed, true) ? $template : 'producer_default';
+}
+
+// --- AJAX: restituisce dati company + template scelto ---
+add_action('wp_ajax_nopriv_check_company_cookie', 'chefchain_check_company_cookie');
+add_action('wp_ajax_check_company_cookie', 'chefchain_check_company_cookie');
+
+function chefchain_check_company_cookie() {
+    $cookie_company = isset($_COOKIE['chefchain_company'])
+        ? sanitize_text_field(wp_unslash(urldecode($_COOKIE['chefchain_company'])))
+        : '';
+
+    $company_id      = 0;
+    $company_name    = $cookie_company;
+    $company_story   = '';
+    $company_website = '';
+    $company_logo    = '';
+    $template        = 'producer_default';
+
+    if ($cookie_company !== '') {
+        $company = get_page_by_title($cookie_company, OBJECT, 'company');
+        $company_id = $company ? (int) $company->ID : 0;
+
+        if (!$company_id) {
+            global $wpdb;
+            $company_id = (int) $wpdb->get_var($wpdb->prepare(
+                "SELECT ID
+                 FROM {$wpdb->posts}
+                 WHERE post_title = %s
+                   AND post_type = 'company'
+                   AND post_status IN ('publish','private')
+                 LIMIT 1",
+                $cookie_company
+            ));
+        }
+
+        if ($company_id) {
+            $company_name    = get_the_title($company_id);
+            $company_website = (string) get_post_meta($company_id, 'company_website', true);
+            $template        = (string) get_post_meta($company_id, 'choose_template', true);
+
+            $allowed = [
+                'back_to_the_roots',
+                'flavors_unfolded',
+                'the_transparent_table',
+                'producer_default',
+            ];
+            if (!in_array($template, $allowed, true)) {
+                $template = 'producer_default';
+            }
+
+            $story_parts = array_filter([
+                get_post_meta($company_id, 'company_story_box_1', true),
+                get_post_meta($company_id, 'company_story_box_2', true),
+                get_post_meta($company_id, 'company_story_box_3', true),
+                get_post_meta($company_id, 'company_story_box_4', true),
+            ], function ($v) {
+                return is_string($v) && trim($v) !== '';
+            });
+
+            $company_story = implode("\n\n", $story_parts);
+
+            $logo = get_post_meta($company_id, 'company_logo', true);
+            if ($logo && is_numeric($logo)) {
+                $company_logo = wp_get_attachment_url((int) $logo);
+            } elseif (is_string($logo)) {
+                $company_logo = $logo;
+            }
+        }
+    }
+
+    wp_send_json_success([
+        'template'       => $template,
+        'company'        => $cookie_company,
+        'companyName'    => $company_name,
+        'companyStory'   => $company_story,
+        'companyWebsite' => $company_website,
+        'companyLogo'    => $company_logo,
+    ]);
+}
+
+// --- AJAX: ultimi dish della stessa company ---
+add_action('wp_ajax_nopriv_get_recent_dishs', 'chefchain_get_recent_dishs');
+add_action('wp_ajax_get_recent_dishs', 'chefchain_get_recent_dishs');
+
+function chefchain_get_recent_dishs() {
+    global $wpdb;
+
+    $company_name = isset($_GET['company']) ? sanitize_text_field($_GET['company']) : '';
+    $exclude_val  = isset($_GET['exclude']) ? sanitize_text_field($_GET['exclude']) : '';
+
+    if (!$company_name) {
+        wp_send_json_error('Missing company');
+        return;
+    }
+
+    $company_post = get_page_by_title($company_name, OBJECT, 'company');
+    if (!$company_post) {
+        wp_send_json_error('Company not found');
+        return;
+    }
+
+    $owner = get_userdata((int) $company_post->post_author);
+    if (!$owner) {
+        wp_send_json_error('Owner not found');
+        return;
+    }
+
+    $email = $owner->user_email;
+
+    $rows = $wpdb->get_col($wpdb->prepare(
+        "SELECT value FROM items
+         WHERE user = (SELECT id FROM user WHERE email = %s LIMIT 1)
+           AND type = 1
+           AND status = 1
+           AND value != %s
+         ORDER BY id DESC
+         LIMIT 3",
+        $email,
+        $exclude_val
+    ));
+
+    wp_send_json_success($rows);
+}
+
+
+
+
+// --- GESTIONE BODY CLASS: Carica SEMPRE tutti i 4 template ---
+add_filter( 'body_class', function( $classes ) {
+
+    // Admin: mostra tutto SEMPRE (su qualsiasi pagina)
+    if ( current_user_can( 'manage_options' ) ) {
+        $classes[] = 'company-template-back_to_the_roots';
+        $classes[] = 'company-template-flavors_unfolded';
+        $classes[] = 'company-template-the_transparent_table';
+        $classes[] = 'company-template-producer_default';
+        $classes[] = 'is-admin-dev-mode';
+        $classes[] = 'chefchain-ready';
+        return $classes;
+    }
+
+    // Per TUTTE le pagine passport/recipe (NON admin): carica tutti e 4 i template
+    // JavaScript sceglierà quale mostrare
+    if ( ! is_singular( 'company' ) ) {
+        $classes[] = 'company-template-back_to_the_roots';
+        $classes[] = 'company-template-flavors_unfolded';
+        $classes[] = 'company-template-the_transparent_table';
+        $classes[] = 'company-template-producer_default';
+        $classes[] = 'chefchain-loading'; // Classe per nascondere inizialmente
+        return $classes;
+    }
+
+        // Pagina Company singola (solo per NON admin): legge dal meta del post
+    if ( is_singular( 'company' ) ) {
+        $template = get_post_meta( get_the_ID(), 'choose_template', true );
+
+        $allowed = [
+            'back_to_the_roots',
+            'flavors_unfolded',
+            'the_transparent_table',
+            'producer_default',
+        ];
+        if ( ! in_array( $template, $allowed, true ) ) {
+            $template = 'producer_default';
+        }
+
+        $classes[] = 'company-template-' . sanitize_html_class( $template );
+    }
+
+    return $classes;
+}, 20 );
+
+
+
+
+
+// Passa l'URL AJAX al JavaScript
+add_action( 'wp_head', function() {
+    ?>
+    <script type="text/javascript">
+        var ajaxurl = '<?php echo admin_url('admin-ajax.php'); ?>';
+    </script>
+    <?php
+}, 1 );
+
+
+// query recent recipes
+add_action('wp_ajax_nopriv_get_recent_recipes', 'chefchain_get_recent_recipes');
+add_action('wp_ajax_get_recent_recipes',        'chefchain_get_recent_recipes');
+
+function chefchain_get_recent_recipes() {
+    global $wpdb;
+
+    $company_name = isset($_GET['company']) ? sanitize_text_field($_GET['company']) : '';
+    $exclude_val  = isset($_GET['exclude'])  ? sanitize_text_field($_GET['exclude'])  : '';
+
+    if (!$company_name) { wp_send_json_error('Missing company'); return; }
+
+    // 1. Trova la WP company post → post_author → email
+    $company_post = get_page_by_title($company_name, OBJECT, 'company');
+    if (!$company_post) { wp_send_json_error('Company not found'); return; }
+
+    $owner    = get_userdata((int) $company_post->post_author);
+    if (!$owner) { wp_send_json_error('Owner not found'); return; }
+
+    $email = $owner->user_email; // es. damien@chefchain.org
+
+    // 2. Query leggera: solo 3 value (blockchain ID) recenti
+    $rows = $wpdb->get_col($wpdb->prepare(
+        "SELECT value
+         FROM items
+         WHERE user   = (SELECT id FROM user WHERE email = %s LIMIT 1)
+           AND type   = 1
+           AND status = 1
+           AND value != %s
+         ORDER BY id DESC
+         LIMIT 3",
+        $email,
+        $exclude_val
+    ));
+
+    wp_send_json_success($rows);
+}
+
+
+/* inline edit in company page */
+add_action('wp_enqueue_scripts', function () {
+    if (!is_user_logged_in()) {
+        return;
+    }
+
+    $file_path = get_stylesheet_directory() . '/js/ce-live-editor.js';
+    $file_url  = get_stylesheet_directory_uri() . '/js/ce-live-editor.js';
+
+    if (file_exists($file_path)) {
+        wp_enqueue_script(
+            'ce-live-editor',
+            $file_url,
+            [],
+            filemtime($file_path),
+            true
+        );
+
+        wp_localize_script('ce-live-editor', 'ceLiveEditor', [
+            'ajaxurl' => admin_url('admin-ajax.php'),
+            'nonce'   => wp_create_nonce('ce_live_editor_nonce'),
+        ]);
+    }
+});
+
+add_action('wp_ajax_save_live_field', function () {
+    if (!is_user_logged_in()) {
+        wp_send_json_error(['message' => 'Not logged in'], 403);
+    }
+
+    check_ajax_referer('ce_live_editor_nonce', 'nonce');
+
+    $post_id = isset($_POST['post_id']) ? (int) $_POST['post_id'] : 0;
+    $field   = isset($_POST['field']) ? sanitize_key($_POST['field']) : '';
+    $value   = isset($_POST['value']) ? wp_unslash($_POST['value']) : '';
+
+    if (!$post_id || !$field) {
+        wp_send_json_error(['message' => 'Missing data'], 400);
+    }
+
+    if (!current_user_can('edit_post', $post_id)) {
+        wp_send_json_error(['message' => 'Forbidden'], 403);
+    }
+
+    $allowed_fields = [
+        'company_story_title_1',
+        'company_story_box_1',
+        'company_story_title_2',
+        'company_story_box_2',
+        'company_story_title_3',
+        'company_story_box_3',
+        'company_story_title_4',
+        'company_story_box_4',
+    ];
+
+    if (!in_array($field, $allowed_fields, true)) {
+        wp_send_json_error(['message' => 'Field not allowed'], 400);
+    }
+
+    $value = sanitize_textarea_field($value);
+
+    if (strpos($field, 'title') !== false) {
+        $value = str_replace(["\r", "\n"], ' ', $value);
+        $value = sanitize_text_field($value);
+        $value = trim(preg_replace('/\s+/', ' ', $value));
+    }
+
+    $meta_updated = update_post_meta($post_id, $field, $value);
+
+    $acf_updated = null;
+    if (function_exists('update_field')) {
+        $acf_updated = update_field($field, $value, $post_id);
+    }
+
+    wp_send_json_success([
+        'field'        => $field,
+        'value'        => $value,
+        'post_id'      => $post_id,
+        'meta_updated' => $meta_updated,
+        'acf_updated'  => $acf_updated,
+    ]);
+});
+
+add_shortcode('company_live_field', function ($atts) {
+    $atts = shortcode_atts([
+        'field' => '',
+        'tag' => 'div',
+        'multiline' => '0',
+        'placeholder' => '',
+        'post_id' => 0,
+    ], $atts, 'company_live_field');
+
+    $field = sanitize_key($atts['field']);
+    $tag = in_array($atts['tag'], ['h1','h2','h3','h4','h5','h6','div','p'], true) ? $atts['tag'] : 'div';
+    $multiline = $atts['multiline'] === '1' ? '1' : '0';
+    $post_id = (int) $atts['post_id'];
+
+    if (!$post_id) {
+        $post_id = (int) get_queried_object_id();
+    }
+
+    if (!$field || !$post_id) {
+        return '';
+    }
+
+    $value = '';
+
+    if (function_exists('get_field')) {
+        $value = get_field($field, $post_id);
+    }
+
+    if ((!is_string($value) || $value === '')) {
+        $value = get_post_meta($post_id, $field, true);
+    }
+
+    $value = is_string($value) && $value !== '' ? $value : $atts['placeholder'];
+
+    $editable = is_user_logged_in() && current_user_can('edit_post', $post_id) ? 'true' : 'false';
+    $class = strpos($field, 'title') !== false ? 'ce-live-edit ce-title' : 'ce-live-edit ce-description';
+
+    $content = nl2br(esc_html($value));
+
+    return sprintf(
+        '<%1$s class="%2$s" data-field="%3$s" data-post-id="%4$d" data-single-line="%5$s" contenteditable="%6$s">%7$s</%1$s>',
+        esc_attr($tag),
+        esc_attr($class),
+        esc_attr($field),
+        $post_id,
+        esc_attr($multiline === '1' ? '0' : '1'),
+        esc_attr($editable),
+        $content
+    );
+});
+
+/* show edit image popup in company page only to author */
+add_action('wp_footer', function() {
+    if (!is_singular('company')) return;
+    echo '<script>window.chefchainPageData = {
+        postAuthorId: ' . (int) get_post_field('post_author', get_the_ID()) . ',
+        currentUserId: ' . (int) get_current_user_id() . '
+    };</script>';
+}, 5);
+
+// ============================================================
+// CHEFCHAIN: company cookie + template + ownership check
+// ============================================================
+
+if ( ! function_exists( 'cc_normalize_string' ) ) {
+	function cc_normalize_string( $value ) {
+		$value = is_string( $value ) ? $value : '';
+		$value = wp_strip_all_tags( $value );
+		$value = trim( $value );
+		return mb_strtolower( $value );
+	}
+}
+
+if ( ! function_exists( 'cc_get_company_post_by_cookie_company' ) ) {
+	function cc_get_company_post_by_cookie_company( $cookie_company ) {
+		global $wpdb;
+
+		$cookie_company = cc_normalize_string( $cookie_company );
+
+		if ( $cookie_company === '' ) {
+			return null;
+		}
+
+		$post_type = 'company';
+
+		// 1) Match sullo slug
+		$posts = get_posts( [
+			'post_type'        => $post_type,
+			'post_status'      => [ 'publish', 'draft', 'private' ],
+			'numberposts'      => 1,
+			'name'             => sanitize_title( $cookie_company ),
+			'suppress_filters' => false,
+		] );
+
+		if ( ! empty( $posts ) ) {
+			return $posts[0];
+		}
+
+		// 2) Fallback sul titolo
+		$post_id = $wpdb->get_var( $wpdb->prepare(
+			"SELECT ID
+			 FROM {$wpdb->posts}
+			 WHERE post_type = %s
+			   AND post_status IN ('publish','draft','private')
+			   AND LOWER(post_title) = %s
+			 LIMIT 1",
+			$post_type,
+			$cookie_company
+		) );
+
+		if ( $post_id ) {
+			return get_post( (int) $post_id );
+		}
+
+		return null;
+	}
+}
+
+if ( ! function_exists( 'cc_get_template_by_company_post' ) ) {
+	function cc_get_template_by_company_post( $company_post ) {
+		if ( ! $company_post || empty( $company_post->ID ) ) {
+			return 'producer_default';
+		}
+
+		/*
+		 * CAMBIA 'company_template' se il template è salvato con un altro meta key.
+		 * Se non lo sai ancora, lascia così e poi controlla il post company.
+		 */
+		$template = get_post_meta( $company_post->ID, 'company_template', true );
+		$template = is_string( $template ) ? trim( $template ) : '';
+
+		$allowed = [
+			'back_to_the_roots',
+			'flavors_unfolded',
+			'the_transparent_table',
+			'producer_default',
+		];
+
+		if ( $template === '' || ! in_array( $template, $allowed, true ) ) {
+			return 'producer_default';
+		}
+
+		return $template;
+	}
+}
+
+if ( ! function_exists( 'cc_is_current_user_owner_of_company_post' ) ) {
+	function cc_is_current_user_owner_of_company_post( $company_post ) {
+		if ( ! $company_post || empty( $company_post->ID ) ) {
+			return false;
+		}
+
+		if ( ! is_user_logged_in() ) {
+			return false;
+		}
+
+		$current_user_id = (int) get_current_user_id();
+		$post_author_id  = (int) $company_post->post_author;
+
+		return ( $current_user_id > 0 && $post_author_id > 0 && $current_user_id === $post_author_id );
+	}
+}
+
+if ( ! function_exists( 'cc_check_company_cookie' ) ) {
+	function cc_check_company_cookie() {
+		$cookie_company = isset( $_COOKIE['chefchain_company'] )
+			? sanitize_text_field( wp_unslash( $_COOKIE['chefchain_company'] ) )
+			: '';
+
+		$company_post = cc_get_company_post_by_cookie_company( $cookie_company );
+		$template     = cc_get_template_by_company_post( $company_post );
+		$logged_in    = is_user_logged_in();
+		$is_owner     = cc_is_current_user_owner_of_company_post( $company_post );
+
+		wp_send_json_success( [
+			'template'          => $template,
+			'company'           => $cookie_company,
+			'logged_in'         => $logged_in,
+			'is_owner'          => $is_owner,
+			'company_post_id'   => $company_post ? (int) $company_post->ID : 0,
+			'company_author_id' => $company_post ? (int) $company_post->post_author : 0,
+			'current_user_id'   => $logged_in ? (int) get_current_user_id() : 0,
+		] );
+	}
+}
+
+add_action( 'wp_ajax_check_company_cookie', 'cc_check_company_cookie' );
+add_action( 'wp_ajax_nopriv_check_company_cookie', 'cc_check_company_cookie' );
+
+/* product passport copy inline editing */
+if ( ! function_exists( 'cc_get_item_info_by_id' ) ) {
+	function cc_get_item_info_by_id( $item_id ) {
+		$item_id = sanitize_text_field( $item_id );
+
+		if ( ! $item_id ) {
+			return null;
+		}
+
+		$url = home_url( '/getItemsInfo.php?id=' . rawurlencode( $item_id ) );
+
+		$response = wp_remote_get( $url, [
+			'timeout' => 20,
+			'headers' => [
+				'Accept' => 'application/json',
+			],
+		] );
+
+		if ( is_wp_error( $response ) ) {
+			return null;
+		}
+
+		$code = wp_remote_retrieve_response_code( $response );
+		$body = wp_remote_retrieve_body( $response );
+
+		if ( 200 !== (int) $code || ! $body ) {
+			return null;
+		}
+
+		$data = json_decode( $body, true );
+
+		return is_array( $data ) ? $data : null;
+	}
+}
+
+if ( ! function_exists( 'cc_extract_item_owner_email' ) ) {
+	function cc_extract_item_owner_email( $item_data ) {
+		if ( is_array( $item_data ) ) {
+			if ( ! empty( $item_data['owner'] ) ) {
+				return strtolower( trim( sanitize_email( $item_data['owner'] ) ) );
+			}
+
+			if ( ! empty( $item_data['data']['owner'] ) ) {
+				return strtolower( trim( sanitize_email( $item_data['data']['owner'] ) ) );
+			}
+		}
+
+		if ( is_object( $item_data ) ) {
+			if ( ! empty( $item_data->owner ) ) {
+				return strtolower( trim( sanitize_email( $item_data->owner ) ) );
+			}
+
+			if ( ! empty( $item_data->data->owner ) ) {
+				return strtolower( trim( sanitize_email( $item_data->data->owner ) ) );
+			}
+		}
+
+		return '';
+	}
+}
+
+add_action( 'wp_ajax_cc_passport_owner_check',        'cc_passport_owner_check' );
+add_action( 'wp_ajax_nopriv_cc_passport_owner_check', 'cc_passport_owner_check' );
+
+function cc_passport_owner_check() {
+
+    $item_id = isset( $_POST['itemid'] )
+        ? sanitize_text_field( wp_unslash( $_POST['itemid'] ) )
+        : '';
+
+    if ( ! $item_id ) {
+        wp_send_json_error( [ 'message' => 'Missing itemid' ], 400 );
+    }
+
+    $logged_in          = is_user_logged_in();
+    $is_owner           = false;
+    $current_user_email = '';
+
+    if ( $logged_in ) {
+        $current_user       = wp_get_current_user();
+        $current_user_email = ! empty( $current_user->user_email )
+            ? strtolower( trim( $current_user->user_email ) )
+            : '';
+    }
+
+    $item_data = cc_get_item_info_by_id( $item_id );
+
+    if ( empty( $item_data ) ) {
+        wp_send_json_error( [ 'message' => 'Item not found' ], 404 );
+    }
+
+    $item_owner_email = cc_extract_item_owner_email( $item_data );
+
+    if ( $logged_in && $current_user_email && $item_owner_email ) {
+        $is_owner = ( $current_user_email === $item_owner_email );
+    }
+
+    wp_send_json_success( [
+        'logged_in'      => $logged_in,
+        'is_owner'       => $is_owner,
+        'session_owner'  => $current_user_email,   // WP login email
+        'jwt_owner'      => $item_owner_email,      // owner nell'item (blockchain/JWT)
+    ] );
+}
+
+/* product passport copy SAVE inline editing */
+add_action( 'wp_ajax_cc_save_passport_inline_field', 'cc_save_passport_inline_field' );
+
+function cc_save_passport_inline_field() {
+	if ( ! is_user_logged_in() ) {
+		wp_send_json_error( [ 'message' => 'Unauthorized' ], 403 );
+	}
+
+	$item_id     = isset( $_POST['itemid'] ) ? sanitize_text_field( wp_unslash( $_POST['itemid'] ) ) : '';
+	$field_key   = isset( $_POST['fieldkey'] ) ? sanitize_key( wp_unslash( $_POST['fieldkey'] ) ) : '';
+	$field_value = isset( $_POST['fieldvalue'] ) ? sanitize_textarea_field( wp_unslash( $_POST['fieldvalue'] ) ) : '';
+
+	if ( ! $item_id || ! $field_key ) {
+		wp_send_json_error( [ 'message' => 'Missing parameters' ], 400 );
+	}
+
+	$allowed_fields = [
+		'name',
+		'description',
+		'title',
+		'producername',
+		'producerstory',
+		'environmentalandbiodiversityimpact',
+		'animalwelfare',
+		'socialimpact',
+		'certifications',
+	];
+
+	if ( ! in_array( $field_key, $allowed_fields, true ) ) {
+		wp_send_json_error( [ 'message' => 'Field not allowed' ], 400 );
+	}
+
+	if ( ! function_exists( 'cc_get_item_info_by_id' ) ) {
+		wp_send_json_error( [ 'message' => 'Lookup function missing' ], 500 );
+	}
+
+	$item_data = cc_get_item_info_by_id( $item_id );
+
+	if ( empty( $item_data ) || ! is_array( $item_data ) ) {
+		wp_send_json_error( [ 'message' => 'Item not found' ], 404 );
+	}
+
+	$current_user       = wp_get_current_user();
+	$current_user_email = ! empty( $current_user->user_email )
+		? strtolower( trim( $current_user->user_email ) )
+		: '';
+
+	$item_owner_email = cc_extract_item_owner_email( $item_data );
+
+	$is_owner = ( $current_user_email && $item_owner_email && $current_user_email === $item_owner_email );
+
+	if ( ! $is_owner ) {
+		wp_send_json_error( [ 'message' => 'Forbidden' ], 403 );
+	}
+
+	if ( ! function_exists( 'cc_update_passport_item_field' ) ) {
+		wp_send_json_error( [ 'message' => 'Update function missing' ], 500 );
+	}
+
+	$updated = cc_update_passport_item_field( $item_id, $field_key, $field_value );
+
+	if ( ! $updated ) {
+		wp_send_json_error( [ 'message' => 'Save failed' ], 500 );
+	}
+
+	wp_send_json_success( [
+		'message'   => 'Saved',
+		'field_key' => $field_key,
+		'value'     => $field_value,
+	] );
+}
